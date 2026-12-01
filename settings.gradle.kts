@@ -4,7 +4,7 @@ rootProject.name = "AWTHelper"
 
 pluginManagement {
     plugins {
-        id("org.jetbrains.kotlin.jvm") version "1.9.25"
+        id("org.jetbrains.kotlin.jvm") version "2.3.20"
     }
 }
 

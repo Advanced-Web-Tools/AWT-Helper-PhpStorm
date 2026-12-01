@@ -8,7 +8,7 @@ import java.net.*
 import java.util.concurrent.TimeUnit
 
 class UpstreamCliTest {
-    @Test fun originalCliParsesInstallationInputWithSpacesQuotesAndPort() {
+    @Test fun publishedCliInstallsSqliteWithNamedArgumentsAndPersistsWebsitePath() {
         val php=System.getProperty("awt.php")
         val fixtures=System.getProperty("awt.fixtures")
         assumeTrue(php != null && fixtures != null && Files.isRegularFile(Path.of(fixtures,"framework.zip")))
@@ -16,13 +16,18 @@ class UpstreamCliTest {
         try {
             Archives.extract(Path.of(fixtures,"framework.zip"),root.resolve("framework"),"awt")
             val fw=root.resolve("framework")
-            val db=DatabaseInput("db.local",3307,"existing","user name","fixture 'password' with \\ and \"", "My Website","/sajt1/public")
-            val input=Commands.installerInput(db)
+            validateFramework(fw, false)
+            val install = InstallationInput("My \"AWT\" Website \\ Demo", "/sajt1/public")
+            val input = Commands.installerInput(install)
             val script="require " + phpString(fw.resolve("awt_src/classes/cli/CLIHandler.php").toString()) + ";echo json_encode((new \\cli\\CLIHandler())->parseInput(trim(stream_get_contents(STDIN))));"
-            val result=Php.capture(listOf(php!!,"-r",script),null,input.lineSequence().first())
-            assertEquals(json.toJsonTree(db.installerArguments()),com.google.gson.JsonParser.parseString(result))
-            val help=Php.capture(listOf(php,"awt"),fw,"help install\n")
-            assertTrue(help.contains("seven arguments")); assertTrue(help.contains("host_path"))
+            val result = Php.capture(listOf(php!!, "-r", script), null, input.lineSequence().first())
+            val expected = listOf("install", "type:sqlite", "name:" + install.website, "path:" + install.hostPath)
+            assertEquals(json.toJsonTree(expected),com.google.gson.JsonParser.parseString(result))
+
+            val config = HelperConfig(frameworkPath = fw.toString(), mode = FrameworkMode.INSTALLED, phpExecutable = php)
+            Php.installSqliteFramework(null, config, install)
+            assertTrue(Files.size(fw.resolve("awt_db.sqlite")) > 0)
+            assertEquals(install.hostPath, Php.sitePath(null, config, null))
         } finally { Archives.deleteTree(root) }
     }
     @Test fun realPhpServerServesUrlPrefixAndStopsItsOwnProcess() {

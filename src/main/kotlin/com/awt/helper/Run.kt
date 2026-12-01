@@ -9,7 +9,11 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.options.SettingsEditor
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.ide.BrowserUtil
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.Key
+import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.panel
 import org.jdom.Element
 import java.nio.file.Path
 import java.net.*
@@ -81,7 +85,7 @@ class AwtConfiguration(project: Project, factory: ConfigurationFactory, name: St
         try {
             val config = effective()
             Php.executable(project, config.phpExecutable)
-            if(server && config.mode != FrameworkMode.REFERENCE) {
+            if(server && config.mode.canServe) {
                 validateFramework(Path.of(config.frameworkPath), true)
                 require(config.port in 1..65535 && config.host.isNotBlank()) { "Invalid server host or port." }
             } else require(java.nio.file.Files.isRegularFile(project.rootPath().resolve("build/runtime/run.php"))) { "AWT build environment is missing." }
@@ -162,11 +166,18 @@ class AwtConfiguration(project: Project, factory: ConfigurationFactory, name: St
 }
 class AwtRunEditor(private val project: Project, private val server: Boolean) : SettingsEditor<AwtConfiguration>() {
     private val form = ConfigForm(project, showFramework = server)
-    private val useProject = com.intellij.ui.components.JBCheckBox("Use AWT Helper project settings", true)
-    private val mode = javax.swing.JComboBox(arrayOf("Build", "Build & Deploy"))
-    private val panel = javax.swing.JPanel(java.awt.BorderLayout()).apply {
-        add(javax.swing.JPanel().apply { add(useProject); if(!server) add(mode) }, java.awt.BorderLayout.NORTH)
-        add(form.panel, java.awt.BorderLayout.CENTER)
+    private val useProject = JBCheckBox("Use AWT Helper project settings", true)
+    private val mode = ComboBox(arrayOf("Build", "Build & Deploy"))
+    private val panel = panel {
+        row { cell(useProject) }
+        if (!server) row("Run mode:") { cell(mode) }
+        row { cell(form.panel).align(AlignX.FILL) }
+        if (!server) {
+            row {
+                comment("Deployment action is saved for this run configuration. " +
+                    "After a successful install, the next deployment uses update.")
+            }
+        }
     }
     init {
         form.path.isEnabled=false; form.mode.isEnabled=false
@@ -174,10 +185,6 @@ class AwtRunEditor(private val project: Project, private val server: Boolean) : 
         form.mode.toolTipText=form.path.toolTipText
         useProject.addActionListener { updateOverrides() }
         mode.addActionListener { updateOverrides() }
-        if (!server) panel.add(com.intellij.ui.components.JBLabel(
-            "<html>Deployment action is saved for this run configuration.<br>" +
-                "After a successful install, the next deployment uses update.</html>"
-        ), java.awt.BorderLayout.SOUTH)
     }
     private fun updateOverrides() {
         listOf(form.php, form.host, form.port, form.browser, form.release, form.format,
@@ -219,7 +226,7 @@ class AwtRunner : com.intellij.execution.runners.AsyncProgramRunner<RunnerSettin
             override fun run(indicator: com.intellij.openapi.progress.ProgressIndicator) {
                 try {
                     val c=configuration.effective()
-                    val serve=configuration.server && c.mode != FrameworkMode.REFERENCE
+                    val serve=configuration.server && c.mode.canServe
                     if(configuration.deploy && !configuration.server) require(Secrets.get(environment.project.rootPath(),"development").isNotBlank()) { "Set a development secret in Settings → AWT Helper before deploying." }
                     Php.check(environment.project,c.phpExecutable,if(serve) listOf("PDO") else if(configuration.deploy && !configuration.server) listOf("zip","curl") else listOf("zip"),serve,indicator)
                     if(serve) {

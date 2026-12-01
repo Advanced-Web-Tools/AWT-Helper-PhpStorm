@@ -5,6 +5,7 @@
   <description><![CDATA[Create AWT packages, build and deploy with the official AWT build environment, and run a local framework server.]]></description>
   <depends>com.intellij.modules.platform</depends>
   <depends>com.jetbrains.php</depends>
+  <depends>Git4Idea</depends>
   <extensions defaultExtensionNs="com.intellij">
     <directoryProjectGenerator implementation="com.awt.helper.AwtProjectGenerator"/>
     <projectConfigurable id="awt.helper" displayName="AWT Helper" instance="com.awt.helper.AwtSettings"/>
@@ -13,8 +14,24 @@
     <configurationType implementation="com.awt.helper.AwtServerType"/>
     <postStartupActivity implementation="com.awt.helper.AwtStartup"/>
     <notificationGroup id="AWT Helper" displayType="BALLOON"/>
+    <psi.referenceContributor language="PHP" implementation="com.awt.helper.AwtRouteReferenceContributor"/>
+    <referencesSearch implementation="com.awt.helper.AwtRouteReferencesSearch"/>
   </extensions>
   <actions>
+    <action id="AWT.ValidatePackage" class="com.awt.helper.ValidatePackageAction"
+            text="AWT: Validate Package"
+            description="Check the AWT package, manifest, and PHP environment"
+            icon="com.awt.helper.AwtIcons.project">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+    </action>
+    <action id="AWT.UpdateDependencies" class="com.awt.helper.UpdateDependenciesAction"
+            text="AWT: Update Dependencies"
+            description="Choose a Marketplace release for a declared dependency and refresh its PHP library"
+            icon="com.awt.helper.AwtIcons.project">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+    </action>
     <action id="AWT.ReloadDependencies" class="com.awt.helper.ReloadDependenciesAction"
             text="AWT: Reload Dependencies"
             description="Download dependencies from the current package manifest and refresh PHP library links"

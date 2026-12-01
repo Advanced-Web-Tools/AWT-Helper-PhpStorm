@@ -92,6 +92,68 @@ class CoreTest {
         fails { ReleaseClient.select(releases,"main") }
         fails { ReleaseClient.select(emptyList(),"Latest") }
     }
+    @Test fun importsFlatPackageWithGitMetadataAndUpdatesBuildRuntime() {
+        val root = temporary.newFolder().toPath()
+        val manifestText = json.toJson(Manifest(name = "Blog", description = "Existing PackageName"))
+        val packageCode = "<?php // preserve PackageName tokens"
+        Files.writeString(root.resolve("manifest.json"), manifestText)
+        Files.writeString(root.resolve("main.php"), packageCode)
+        Files.createDirectory(root.resolve(".git"))
+        Files.writeString(root.resolve(".git/HEAD"), "ref: refs/heads/main\n")
+        Files.writeString(root.resolve(".gitignore"), "custom.log\n.awt/\n")
+        Files.createDirectories(root.resolve("build/runtime"))
+        Files.writeString(root.resolve("build/runtime/run.php"), "<?php // old runtime")
+        Files.writeString(root.resolve("build/custom.php"), "<?php // custom")
+        Files.writeString(root.resolve("build/dev_env.json"), """{"custom":true,"devSecret":"old-secret"}""")
+        val archive = zip(
+            "build/runtime/constants.php" to text("<?php define('NAME', '');"),
+            "build/runtime/run.php" to text("<?php // official runtime"),
+            "build/dev_env.json" to text("{}"),
+            "build.sh" to text("php build/runtime/run.php")
+        )
+
+        val manifest = ProjectImport.arrangePackage(root)
+        ProjectFiles.prepareImport(root, manifest, HelperConfig(mode = FrameworkMode.BUILD_ONLY), archive, null)
+
+        assertEquals(manifestText, Files.readString(root.resolve("Blog/manifest.json")))
+        assertEquals(packageCode, Files.readString(root.resolve("Blog/main.php")))
+        assertEquals("ref: refs/heads/main\n", Files.readString(root.resolve(".git/HEAD")))
+        assertEquals("<?php define('NAME', 'Blog');", Files.readString(root.resolve("build/runtime/constants.php")))
+        assertEquals("<?php // official runtime", Files.readString(root.resolve("build/runtime/run.php")))
+        assertEquals("<?php // custom", Files.readString(root.resolve("build/custom.php")))
+        assertTrue(Files.isRegularFile(root.resolve("build.sh")))
+        val ignore = Files.readAllLines(root.resolve(".gitignore"))
+        assertEquals("custom.log", ignore.first())
+        assertEquals(1, ignore.count { it == ".awt/" })
+        val environment = Files.readString(root.resolve("build/dev_env.json"))
+        assertTrue(environment.contains("\"custom\": true"))
+        assertFalse(environment.contains("old-secret"))
+        assertEquals("Blog", HelperConfig.read(root)?.packageName)
+    }
+
+    @Test fun importsPackageFromOneDirectSubdirectory() {
+        val root = temporary.newFolder().toPath()
+        val source = Files.createDirectory(root.resolve("repo-folder"))
+        Files.writeString(source.resolve("manifest.json"), json.toJson(Manifest(name = "Blog")))
+        Files.writeString(source.resolve("main.php"), "<?php")
+        Files.writeString(root.resolve("README.md"), "Project documentation")
+
+        assertEquals("Blog", ProjectImport.arrangePackage(root).name)
+        assertTrue(Files.isRegularFile(root.resolve("Blog/main.php")))
+        assertTrue(Files.isRegularFile(root.resolve("README.md")))
+        assertFalse(Files.exists(source))
+    }
+
+    @Test fun acceptsOrganizationGitRemotesAndRejectsEmbeddedCredentials() {
+        listOf("https://github.com/organization/private.git", "git@github.com:organization/private.git",
+            "ssh://git@code.example.com:2222/group/team/repo.git").forEach {
+            assertEquals(it, ProjectImport.validateRemote(it))
+        }
+        listOf("https://token@github.com/organization/private.git", "ssh://user:password@code.example.com/repo.git",
+            "https://github.com/org/repo?token=secret", "ext::command", "file:///some/repo", "--help").forEach {
+            fails { ProjectImport.validateRemote(it) }
+        }
+    }
     @Test fun buildAndDeploymentUseSupportedArgumentsAndInput() {
         assertEquals(listOf("build/runtime/run.php"),Commands.build(false,false))
         assertEquals(listOf("build/runtime/run.php","--fast"),Commands.build(false,true))
@@ -99,15 +161,19 @@ class CoreTest {
         assertEquals("n\n",Commands.input(false)); assertEquals("",Commands.input(true))
         assertFalse(Commands.build(false,true).contains("--install"))
     }
-    @Test fun runModesAndDatabasePortPreserveUrlPath() {
+    @Test fun runModesAndSqliteInstallerPreserveUrlPath() {
         assertTrue(Commands.runIsBuild(FrameworkMode.REFERENCE))
         assertFalse(Commands.runIsBuild(FrameworkMode.EXISTING)); assertFalse(Commands.runIsBuild(FrameworkMode.INSTALLED))
         assertEquals(listOf("-S","localhost:3000"),Commands.server(HelperConfig()))
-        val db=DatabaseInput("db.local",3307,"existing","user","p'\\x","My Website","/sajt1/public")
-        db.validate()
-        assertEquals(listOf("install","mysql","existing","db.local;port=3307","user","p'\\x","My Website","/sajt1/public"),db.installerArguments())
-        fails { db.copy(name="evil;dbname=other").validate() }
-        fails { db.copy(hostPath="C:\\folder").validate() }
+        val installation = InstallationInput("My \"Website\" \\ docs", "/sajt1/public")
+        assertEquals(
+            "install type:\"sqlite\" name:\"My \\\"Website\\\" \\\\ docs\" path:\"/sajt1/public\"\nn\nn\n",
+            Commands.installerInput(installation)
+        )
+        fails { Commands.installerInput(installation.copy(website = "")) }
+        fails { Commands.installerInput(installation.copy(website = "A\nB")) }
+        fails { Commands.installerInput(installation.copy(hostPath = "C:\\folder")) }
+        fails { Commands.installerInput(installation.copy(hostPath = "/site\rinjected")) }
     }
     @Test fun redactsSecretsAcrossProcessOutputChunks() {
         val filter=Redactor("0123456789secret")

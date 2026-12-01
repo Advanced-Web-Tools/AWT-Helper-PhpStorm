@@ -4,7 +4,11 @@ import com.google.gson.*
 import java.nio.file.*
 
 val json: Gson = GsonBuilder().setPrettyPrinting().serializeNulls().create()
-enum class FrameworkMode { EXISTING, REFERENCE, INSTALLED }
+enum class FrameworkMode {
+    EXISTING, REFERENCE, INSTALLED, BUILD_ONLY;
+
+    val canServe: Boolean get() = this == EXISTING || this == INSTALLED
+}
 data class Dependency(val name: String = "", val version: String = "*", val url: String = "")
 data class Manifest(
     var name: String = "PackageName", var version: String = "1.0.0",
@@ -71,6 +75,15 @@ data class HelperConfig(
     var managedContentExclusion: String? = null,
     var managedDependencyIncludePaths: List<String> = emptyList()
 ) {
+    internal fun packageDirectory(root: Path): Path {
+        val name = Path.of(packageName)
+        require(!name.isAbsolute && name.nameCount == 1 && name.toString() == packageName &&
+            packageName !in listOf("", ".", "..")) {
+            "The AWT Helper package directory is invalid."
+        }
+        return root.resolve(name)
+    }
+
     fun save(root: Path) {
         val file = root.resolve(".awt/helper/helper.json")
         Files.createDirectories(file.parent)
@@ -80,15 +93,54 @@ data class HelperConfig(
         fun read(root: Path): HelperConfig? = root.resolve(".awt/helper/helper.json").takeIf { Files.isRegularFile(it) }?.let { json.fromJson(Files.readString(it), HelperConfig::class.java) }
     }
 }
-data class DatabaseInput(val host: String, val port: Int, val name: String, val username: String, val password: String, val website: String, val hostPath: String) {
-    fun validate() {
-        require(host.matches(Regex("[A-Za-z0-9.:-]+"))) { "Invalid database hostname." }
-        require(port in 1..65535) { "Database port must be 1–65535." }
-        require(name.isNotBlank() && !name.contains(';') && username.isNotBlank() && website.isNotBlank()) { "Database name, username and website name are required." }
-        require(hostPath.startsWith('/') && !hostPath.contains('?') && !hostPath.contains('#') && !hostPath.contains("..") && !hostPath.contains('\\') && !hostPath.contains('\n')) { "Website hostname path must be a URL path beginning with /." }
+
+internal fun HelperConfig.targetFrameworkVersion(): String? {
+    if (mode == FrameworkMode.BUILD_ONLY) return null
+    val config = Path.of(frameworkPath).resolve("awt_data/config/awt_config.php")
+    return if (Files.isRegularFile(config)) {
+        Regex("""\bconst\s+AWT_VERSION\s*=\s*(['"])([^'"]+)\1\s*;""")
+            .find(Files.readString(config))?.groupValues?.get(2)?.takeIf(Manifest.VERSION::matches)
+    } else null
+}
+// Compare the numeric components and prerelease markers used by the framework's PHP version_compare.
+internal fun compareAwtVersions(left: String, right: String): Int {
+    val component = Regex("[0-9]+|[A-Za-z]+")
+    val a = component.findAll(left).map { it.value }.toList()
+    val b = component.findAll(right).map { it.value }.toList()
+    for (index in 0 until maxOf(a.size, b.size)) {
+        val x = a.getOrNull(index)
+        val y = b.getOrNull(index)
+        val xNumber = x?.toBigIntegerOrNull()
+        val yNumber = y?.toBigIntegerOrNull()
+        val difference = when {
+            xNumber != null && yNumber != null -> xNumber.compareTo(yNumber)
+            x == null && yNumber != null -> -1
+            y == null && xNumber != null -> 1
+            else -> versionRank(x).compareTo(versionRank(y))
+        }
+        if (difference != 0) return difference
     }
-    // Framework uses mysql:host=<host>;dbname=<name> with no separate port argument.
-    fun installerArguments() = listOf("install", "mysql", name, "$host;port=$port", username, password, website, hostPath)
+    return 0
+}
+
+private fun versionRank(part: String?): Int = when {
+    part == null || part.first().isDigit() -> 5
+    part.startsWith("dev") -> 0
+    part.startsWith("alpha") || part.startsWith("a") -> 1
+    part.startsWith("beta") || part.startsWith("b") -> 2
+    part.startsWith("RC") || part.startsWith("rc") -> 4
+    part.startsWith("pl") || part.startsWith("p") -> 6
+    else -> -1
+}
+
+data class InstallationInput(val website: String, val hostPath: String) {
+    fun validate() {
+        require(website.isNotBlank()) { "Website name is required." }
+        require(website.none { it.isISOControl() }) { "Website name must not contain control characters." }
+        require(hostPath.startsWith('/') && !hostPath.contains("..") && hostPath.none {
+            it in "?#\\" || it.isISOControl()
+        }) { "Website URL path must begin with /." }
+    }
 }
 object Commands {
     fun build(deploy: Boolean, fast: Boolean, action: String = "install") = buildList {
@@ -97,17 +149,24 @@ object Commands {
         if (fast) add("--fast")
     }
     fun input(deploy: Boolean) = if (deploy) "" else "n\n"
-    fun installerInput(db: DatabaseInput): String = db.installerArguments().joinToString(" ") { "\"" + it.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" } + "\nn\nn\n"
+    fun installerInput(installation: InstallationInput): String {
+        installation.validate()
+        fun quote(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        return "install type:\"sqlite\" name:" + quote(installation.website) + " path:" +
+            quote(installation.hostPath) + "\nn\nn\n"
+    }
     fun server(config: HelperConfig) = listOf("-S", "${config.host}:${config.port}")
-    fun runIsBuild(mode: FrameworkMode) = mode == FrameworkMode.REFERENCE
+    fun runIsBuild(mode: FrameworkMode) = !mode.canServe
 }
 fun phpString(value: String) = "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 fun validateFramework(path: Path, installed: Boolean) {
-    for (file in listOf("awt", "public/index.php", "bootstrap/boot.php", "awt_src/classes/package/manifest/reader/ManifestReader.php", "awt_data/config/awt_db.php", "awt_data/config/awt_config.php")) {
+    for (file in listOf("awt", "public/index.php", "bootstrap/boot.php", "awt_src/classes/package/manifest/reader/ManifestReader.php", "awt_data/config/awt_config.php")) {
         require(Files.isRegularFile(path.resolve(file))) { "Invalid AWT installation: missing $file." }
     }
     if (installed) {
-        val source=Files.readString(path.resolve("awt_data/config/awt_db.php"))
+        val databaseConfig = path.resolve("awt_data/config/awt_db.php")
+        require(Files.isRegularFile(databaseConfig)) { "Framework is not installed. Missing awt_data/config/awt_db.php." }
+        val source=Files.readString(databaseConfig)
         val databaseType=Regex("const\\s+DB_TYPE\\s*=\\s*(['\"])([^'\"]*)\\1\\s*;").find(source)?.groupValues?.get(2)
         require(!databaseType.isNullOrBlank()) { "Framework is not installed or its DB_TYPE configuration is invalid." }
     }

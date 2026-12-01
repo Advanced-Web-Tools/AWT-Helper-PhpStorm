@@ -22,19 +22,24 @@ object Secrets {
 }
 fun Project.rootPath(): Path = Path.of(basePath ?: error("Project has no local directory."))
 fun notify(project: Project?, message: String, error: Boolean = true) {
-    NotificationGroupManager.getInstance().getNotificationGroup("AWT Helper").createNotification(message, if(error) NotificationType.ERROR else NotificationType.INFORMATION).notify(project)
+    notify(project, message, if (error) NotificationType.ERROR else NotificationType.INFORMATION)
+}
+fun notify(project: Project?, message: String, type: NotificationType) {
+    NotificationGroupManager.getInstance().getNotificationGroup("AWT Helper").createNotification(message, type).notify(project)
 }
 object Integration {
     /** Uses the PHP library model rather than ordinary content roots. Keeps user's include paths. */
     fun sync(project: Project, config: HelperConfig, root: Path = project.rootPath()) {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val framework = Path.of(config.frameworkPath).toAbsolutePath().normalize()
-        require(framework != root.toAbsolutePath().normalize()) { "The framework directory must be separate from the package project directory." }
-        validateFramework(framework, config.mode != FrameworkMode.REFERENCE)
+        val framework = if (config.mode == FrameworkMode.BUILD_ONLY) null else Path.of(config.frameworkPath).toAbsolutePath().normalize()
+        if (framework != null) {
+            require(framework != root.toAbsolutePath().normalize()) { "The framework directory must be separate from the package project directory." }
+            validateFramework(framework, config.mode.canServe)
+        }
         val dependencyPaths = DependencyLibraries.libraryPaths(root).map {
             it.toAbsolutePath().normalize().toString().replace('\\', '/')
         }
-        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(framework)
+        framework?.let { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it) }
         LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root.resolve(".awt"))
         ApplicationManager.getApplication().runWriteAction {
             for (module in ModuleManager.getInstance(project).modules) {
@@ -43,7 +48,7 @@ object Integration {
                     model.contentEntries.forEach { entry ->
                         if (entry.file?.path == root.toString().replace('\\','/')) {
                             val oldExclusion = config.managedContentExclusion
-                            val extraExclusion = if(framework.startsWith(root) && !framework.startsWith(root.resolve(".awt"))) VfsUtil.pathToUrl(framework.toString()) else null
+                            val extraExclusion = if(framework != null && framework.startsWith(root) && !framework.startsWith(root.resolve(".awt"))) VfsUtil.pathToUrl(framework.toString()) else null
                             if(oldExclusion != null && oldExclusion != extraExclusion) entry.excludeFolders.filter { it.url == oldExclusion }.forEach { entry.removeExcludeFolder(it) }
                             if(extraExclusion != null && entry.excludeFolderUrls.none { it == extraExclusion }) { entry.addExcludeFolder(extraExclusion); config.managedContentExclusion=extraExclusion }
                             else if(extraExclusion == null) config.managedContentExclusion=null
@@ -55,11 +60,14 @@ object Integration {
                 } finally { if (!model.isDisposed) model.dispose() }
             }
             val manager = PhpIncludePathManager.getInstance(project)
-            val newPath = framework.toString().replace('\\','/')
+            val newPath = framework?.toString()?.replace('\\','/')
             val oldPath = config.managedIncludePath
             val includes = manager.includePath.toMutableList()
-            if (oldPath != null && oldPath != newPath) includes.removeAll { it == oldPath }
-            if (newPath !in includes) { includes.add(newPath); config.managedIncludePath = newPath }
+            if (oldPath != null && oldPath != newPath) {
+                includes.removeAll { it == oldPath }
+                config.managedIncludePath = null
+            }
+            if (newPath != null && newPath !in includes) { includes.add(newPath); config.managedIncludePath = newPath }
             // If a user already registered it, don't claim ownership or remove it later.
             val ownedDependencies = config.managedDependencyIncludePaths
             includes.removeAll(ownedDependencies.filter { it !in dependencyPaths }.toSet())
@@ -87,7 +95,7 @@ object Integration {
         val build = ensure("AWTBuild", "AWT Build", "build", false)
         ensure("AWTBuild", "AWT Build & Deploy", "deploy", true)
         val server = manager.allSettings.firstOrNull { (it.configuration as? AwtConfiguration)?.managedId == "server" }
-        if (config.mode == FrameworkMode.REFERENCE) {
+        if (!config.mode.canServe) {
             if (server != null) manager.removeConfiguration(server)
             if (manager.selectedConfiguration == null || manager.selectedConfiguration == server) manager.selectedConfiguration = build
         } else {

@@ -115,7 +115,7 @@ object Archives {
         } }
     }
     fun deleteTree(root: Path) {
-        if (Files.exists(root)) Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+        if (Files.exists(root, LinkOption.NOFOLLOW_LINKS)) Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
     }
 }
 object ProjectFiles {
@@ -125,20 +125,59 @@ object ProjectFiles {
         Archives.replaceTemplate(root.resolve(manifest.name), manifest.name, check)
         images.copyTo(root.resolve(manifest.name))
         Files.writeString(root.resolve("${manifest.name}/manifest.json"), json.toJson(images.applyTo(manifest)))
+        installBuildEnvironment(root, manifest.name, buildArchive, false, check)
+        finishSetup(root, manifest, config, frameworkArchive, check)
+    }
+
+    fun prepareImport(root: Path, manifest: Manifest, config: HelperConfig, buildArchive: Path, frameworkArchive: Path?, check: () -> Unit = {}) {
+        installBuildEnvironment(root, manifest.name, buildArchive, true, check)
+        finishSetup(root, manifest, config, frameworkArchive, check)
+    }
+
+    private fun installBuildEnvironment(root: Path, packageName: String, archive: Path, importing: Boolean, check: () -> Unit) {
         val build = root.resolve(".awt/helper/build-stage")
-        Archives.extract(buildArchive, build, "build/runtime/constants.php", check)
-        Files.list(build).use { paths -> paths.forEach { Files.move(it, root.resolve(it.fileName)) } }
-        Files.delete(build)
-        val constants = root.resolve("build/runtime/constants.php")
+        Archives.extract(archive, build, "build/runtime/constants.php", check)
+        val constants = build.resolve("build/runtime/constants.php")
         val source = Files.readString(constants)
         val pattern = Regex("define\\('NAME',\\s*''\\);")
         require(pattern.findAll(source).count() == 1) { "Unsupported build constants: expected a single empty NAME define." }
-        Files.writeString(constants, pattern.replace(source) { "define('NAME', ${phpString(manifest.name)});" })
+        Files.writeString(constants, pattern.replace(source) { "define('NAME', ${phpString(packageName)});" })
+        Files.walk(build).use { paths ->
+            paths.filter { it != build }.forEach { file ->
+                check()
+                val relative = build.relativize(file)
+                val destination = root.resolve(relative)
+                val exists = Files.exists(destination, LinkOption.NOFOLLOW_LINKS)
+                if (Files.isDirectory(file)) {
+                    if (!exists) Files.createDirectory(destination)
+                    else require(Files.isDirectory(destination, LinkOption.NOFOLLOW_LINKS)) { "Build environment directory conflicts with $relative." }
+                } else {
+                    if (exists) require(importing && Files.isRegularFile(destination, LinkOption.NOFOLLOW_LINKS)) {
+                        "Build environment file conflicts with $relative."
+                    }
+                    if (!exists || relative.startsWith(Path.of("build/runtime"))) {
+                        Files.move(file, destination, StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+            }
+        }
+        Archives.deleteTree(build)
+    }
+
+    private fun finishSetup(root: Path, manifest: Manifest, config: HelperConfig, frameworkArchive: Path?, check: () -> Unit) {
         if (frameworkArchive != null) Archives.extract(frameworkArchive, root.resolve(".awt/framework"), "awt", check)
         config.packageName = manifest.name
         config.save(root)
         writeBuildEnvironment(root, config, "")
-        Files.writeString(root.resolve(".gitignore"), ".awt/\nbuild/dev_env.json\nbuild/.file_cache.json\nreleases/\n.idea/\n")
+        val ignore = root.resolve(".gitignore")
+        val rules = listOf(".awt/", "build/dev_env.json", "build/.file_cache.json", "releases/", ".idea/")
+        require(!Files.exists(ignore, LinkOption.NOFOLLOW_LINKS) || Files.isRegularFile(ignore, LinkOption.NOFOLLOW_LINKS)) { "Expected .gitignore to be a regular file." }
+        val previous = if (Files.exists(ignore)) Files.readString(ignore) else ""
+        val missing = rules - previous.lineSequence().map(String::trim).toSet()
+        if (missing.isNotEmpty()) {
+            val separator = if (previous.isNotEmpty() && !previous.endsWith('\n')) "\n" else ""
+            Files.writeString(ignore, previous + separator + missing.joinToString("\n", postfix = "\n"))
+        }
     }
     fun writeBuildEnvironment(root: Path, config: HelperConfig, secret: String) {
         val path = root.resolve("build/dev_env.json")
