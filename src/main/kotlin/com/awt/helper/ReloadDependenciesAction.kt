@@ -26,12 +26,8 @@ class ReloadDependenciesAction : DumbAwareAction() {
             override fun run(indicator: ProgressIndicator) {
                 try {
                     val config = HelperConfig.read(root) ?: error("This project has no AWT Helper configuration.")
-                    val packageDirectory = root.resolve(config.packageName).normalize()
-                    require(config.packageName.isNotBlank() && packageDirectory.parent == root.normalize()) {
-                        "The AWT Helper package directory is invalid."
-                    }
-                    val manifest = Manifest.read(Files.readString(packageDirectory.resolve("manifest.json")))
-                    DependencyLibraries.reload(root, manifest.dependencies,
+                    val packageDirectory = config.packageDirectory(root)
+                    DependencyLibraries.reloadFromManifest(root, packageDirectory.resolve("manifest.json"),
                         { indicator.checkCanceled() }, { indicator.text = it })
                     ApplicationManager.getApplication().invokeLater {
                         if (!project.isDisposed) {

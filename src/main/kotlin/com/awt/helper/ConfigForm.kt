@@ -1,16 +1,17 @@
 package com.awt.helper
 
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.ui.components.JBCheckBox
-import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.panel
 import java.net.URI
-import javax.swing.JComboBox
-import javax.swing.JPasswordField
 
 class ConfigForm(private val project: Project?, showFramework: Boolean = true) {
     val path = browseField(true, "AWT framework directory", project)
-    val mode = JComboBox(FrameworkMode.values())
+    val mode = ComboBox(FrameworkMode.entries.toTypedArray())
     val php = browseField(false, "Local PHP executable", project)
     val host = JBTextField("localhost")
     val port = JBTextField("3000")
@@ -19,30 +20,31 @@ class ConfigForm(private val project: Project?, showFramework: Boolean = true) {
     val format = JBTextField("<name>-<version>")
     val address = JBTextField("http://localhost:3000")
     val endpoint = JBTextField("/dev/install")
-    val secret = JPasswordField()
+    val secret = JBPasswordField()
     val fast = JBCheckBox("Fast build (--fast)")
-    val action = JComboBox(arrayOf("install", "update"))
+    val action = ComboBox(arrayOf("install", "update"))
 
-    val panel = Form().apply {
+    val panel = panel {
         if (showFramework) {
-            add("Framework path", path)
-            add("Framework mode", mode)
+            row("Framework path:") { cell(path).align(AlignX.FILL) }
+            row("Framework mode:") { cell(mode) }
         }
-        add("PHP interpreter", php)
-        add("", JBLabel("Leave empty to use the PhpStorm project interpreter (local only)."))
+        row("PHP interpreter:") {
+            cell(php).align(AlignX.FILL).comment("Leave empty to use the PhpStorm project interpreter (local only).")
+        }
         if (showFramework) {
-            add("Server host", host)
-            add("Server port", port)
-            add("Browser", browser)
+            row("Server host:") { cell(host).align(AlignX.FILL) }
+            row("Server port:") { cell(port).align(AlignX.FILL) }
+            row("Browser:") { cell(browser) }
         }
-        add("Release folder", release)
-        add("Build save format", format)
-        add("Build mode", fast)
-        add("Deployment address", address)
-        add("Remote install path", endpoint)
-        add("Development secret", secret)
-        add("Deployment action", action)
-    }.panel
+        row("Release folder:") { cell(release).align(AlignX.FILL) }
+        row("Build save format:") { cell(format).align(AlignX.FILL) }
+        row("Build mode:") { cell(fast) }
+        row("Deployment address:") { cell(address).align(AlignX.FILL) }
+        row("Remote install path:") { cell(endpoint).align(AlignX.FILL) }
+        row("Development secret:") { cell(secret).align(AlignX.FILL) }
+        row("Deployment action:") { cell(action) }
+    }
 
     fun load(config: HelperConfig) {
         path.text = config.frameworkPath

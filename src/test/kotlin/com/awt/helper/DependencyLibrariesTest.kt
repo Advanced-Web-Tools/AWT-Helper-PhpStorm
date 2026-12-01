@@ -17,6 +17,32 @@ import java.util.zip.ZipOutputStream
 class DependencyLibrariesTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun marketplaceUpdateRollsBackIfTheManifestChangedAndChecksArchiveVersion() {
+        val root = temporary.newFolder().toPath()
+        val library = Files.createDirectories(root.resolve(".awt/dependencies/Core"))
+        val old = library.resolve("old.php")
+        Files.writeString(old, "old library")
+        withDownload(packageZip("Core")) { url ->
+            val mismatched = Dependency("Core", "2.0.0", url)
+            assertThrows(IllegalArgumentException::class.java) {
+                DependencyLibraries.update(root, mismatched, {}, {}) { fail("Wrong archive version") }
+            }
+            val release = mismatched.copy(version = "1.0.0")
+            val manifestChanged = IllegalStateException("Manifest changed")
+            assertSame(manifestChanged, assertThrows(IllegalStateException::class.java) {
+                DependencyLibraries.update(root, release, {}, {}) { throw manifestChanged }
+            })
+            assertEquals("old library", Files.readString(old))
+            assertFalse(Files.exists(library.resolve("Core.php")))
+            var committed = false
+            DependencyLibraries.update(root, release, {}, {}) { committed = true }
+            assertTrue(committed)
+            assertTrue(Files.isRegularFile(library.resolve("Core.php")))
+            assertFalse(Files.exists(old))
+        }
+        assertNoTemporaryDownloads(root)
+    }
+
     @Test fun reloadReplacesDownloadsAndPreservesLibrariesWithoutUrls() {
         val root = temporary.newFolder().toPath()
         val core = root.resolve(".awt/dependencies/Core")
@@ -121,6 +147,27 @@ class DependencyLibrariesTest {
             }
             assertFalse(Files.exists(root.resolve(".awt/dependencies/Core")))
             assertNoTemporaryDownloads(root)
+        }
+    }
+
+    @Test fun projectCreationReports404AndDownloadsRemainingDependencies() {
+        val root = temporary.newFolder().toPath()
+        withDownload(byteArrayOf(), 404) { missingUrl ->
+            withDownload(packageZip("Core")) { coreUrl ->
+                val dependencies = listOf(Dependency("Missing", "*", missingUrl), Dependency("Core", "*", coreUrl))
+                val manifest = root.resolve("manifest.json")
+                Files.writeString(manifest, json.toJson(Manifest(name = "Blog", dependencies = dependencies)))
+                val failures = mutableMapOf<String, String?>()
+                DependencyLibraries.download(root, dependencies, onFailure = { dependency, failure ->
+                    failures[dependency.name] = failure.message
+                })
+
+                assertEquals(setOf("Missing"), failures.keys)
+                assertTrue(failures.getValue("Missing")!!.contains("HTTP 404"))
+                assertEquals(dependencies, Manifest.read(Files.readString(manifest)).dependencies)
+                assertEquals(listOf(root.resolve(".awt/dependencies/Core")), DependencyLibraries.libraryPaths(root))
+                assertNoTemporaryDownloads(root)
+            }
         }
     }
 

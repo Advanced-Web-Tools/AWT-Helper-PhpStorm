@@ -3,13 +3,15 @@ package com.awt.helper
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
-import com.intellij.ui.components.JBLabel
 import com.jetbrains.php.config.PhpProjectConfigurationFacade
 import com.jetbrains.php.config.interpreters.PhpInterpreter
 import com.jetbrains.php.config.interpreters.PhpInterpretersManagerImpl
 import java.awt.Container
 import java.nio.file.Files
 import javax.swing.JButton
+import javax.swing.JComboBox
+import javax.swing.JLabel
+import javax.swing.SwingUtilities
 
 class PhpInterpreterTest : BasePlatformTestCase() {
     fun testBlankWizardInterpreterUsesCurrentProjectAndCanBeInherited() {
@@ -43,10 +45,7 @@ class PhpInterpreterTest : BasePlatformTestCase() {
             val wizard = AwtWizardPeer(project)
             val panel = wizard.component as Container
             components(panel).filterIsInstance<JButton>().first { it.text == "Next: Framework" }.doClick()
-            val row = components(panel).filterIsInstance<Container>().first { container ->
-                container.components.filterIsInstance<JBLabel>().any { it.text == "Framework directory" }
-            }
-            row.components.filterIsInstance<TextFieldWithBrowseButton>().single().text = framework.toString()
+            browseField(panel, "Framework directory:").text = framework.toString()
             assertNull(wizard.validate())
             val input = wizard.settings
             assertEquals("", input.config.phpExecutable)
@@ -80,6 +79,53 @@ class PhpInterpreterTest : BasePlatformTestCase() {
             manager.setInterpreters(previous)
             facade.projectConfiguration.interpreterName = name
         }
+    }
+
+    fun testLocalImportWizardCopiesPackageAndDefaultsToBuildOnly() {
+        val fixture = Files.createTempDirectory("awt-local-import-")
+        try {
+            val source = Files.createDirectory(fixture.resolve("source"))
+            val target = Files.createDirectory(fixture.resolve("target"))
+            val stage = fixture.resolve("stage")
+            Files.writeString(source.resolve("manifest.json"), json.toJson(Manifest(name = "Blog")))
+            Files.writeString(source.resolve("main.php"), "<?php // original")
+            Files.createDirectories(source.resolve(".awt/helper"))
+            Files.writeString(source.resolve(".awt/helper/helper.json"), "{}")
+            Files.createDirectory(source.resolve(".idea"))
+
+            val wizard = AwtWizardPeer(project)
+            val location = TextFieldWithBrowseButton().apply { text = target.toString() }
+            val panel = wizard.getComponent(location, object : Runnable {
+                override fun run() = Unit
+            }) as Container
+            val controls = components(panel)
+            controls.filterIsInstance<JComboBox<*>>().first { it.getItemAt(1)?.toString() == "LOCAL" }.selectedIndex = 1
+            browseField(panel, "Source directory:").text = source.toString()
+            controls.filterIsInstance<JButton>().first { it.text == "Next: Framework" }.doClick()
+            browseField(panel, "PHP interpreter:").text = "/fake/local/php"
+            assertNull(wizard.validate())
+            location.text = source.toString()
+            assertNotNull(wizard.validate())
+            location.text = target.toString()
+
+            val input = wizard.settings
+            assertEquals(PackageSource.Local(source), input.source)
+            assertEquals(FrameworkMode.BUILD_ONLY, input.config.mode)
+            ProjectImport.stage(input.source, project, stage, target) {}
+            ProjectImport.arrangePackage(stage)
+            assertEquals("<?php // original", Files.readString(stage.resolve("Blog/main.php")))
+            assertTrue(Files.isRegularFile(source.resolve("main.php")))
+            assertFalse(Files.exists(stage.resolve(".awt")))
+            assertFalse(Files.exists(stage.resolve(".idea")))
+        } finally {
+            Archives.deleteTree(fixture)
+        }
+    }
+
+    private fun browseField(panel: Container, label: String): TextFieldWithBrowseButton {
+        val input = components(panel).filterIsInstance<JLabel>().single { it.text == label }.labelFor
+        return input as? TextFieldWithBrowseButton
+            ?: SwingUtilities.getAncestorOfClass(TextFieldWithBrowseButton::class.java, input) as TextFieldWithBrowseButton
     }
 
     private fun components(container: Container): List<java.awt.Component> =

@@ -1,6 +1,7 @@
 package com.awt.helper
 
 import com.google.gson.JsonParser
+import com.intellij.openapi.progress.ProcessCanceledException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.channels.FileChannel
@@ -18,13 +19,35 @@ object DependencyLibraries {
         check: () -> Unit = {},
         progress: (String) -> Unit = {}
     ) {
+        withDependencyLock(root) { reloadPackages(root, dependencies, check, progress) }
+    }
+
+    internal fun reloadFromManifest(root: Path, manifest: Path, check: () -> Unit, progress: (String) -> Unit) {
+        withDependencyLock(root) {
+            reloadPackages(root, Manifest.read(Files.readString(manifest)).dependencies, check, progress)
+        }
+    }
+
+    internal fun update(
+        root: Path,
+        dependency: Dependency,
+        check: () -> Unit,
+        progress: (String) -> Unit,
+        commitManifest: () -> Unit
+    ) {
+        withDependencyLock(root) {
+            reloadPackages(root, listOf(dependency), check, progress, commitManifest)
+        }
+    }
+
+    private fun withDependencyLock(root: Path, operation: () -> Unit) {
         val helper = root.resolve(".awt/helper")
         Files.createDirectories(helper)
         FileChannel.open(helper.resolve("dependencies.lock"),
             StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
             val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
             requireNotNull(lock) { "Dependencies are already being reloaded for this project." }
-            lock.use { reloadPackages(root, dependencies, check, progress) }
+            lock.use { operation() }
         }
     }
 
@@ -32,7 +55,8 @@ object DependencyLibraries {
         root: Path,
         dependencies: List<Dependency>,
         check: () -> Unit,
-        progress: (String) -> Unit
+        progress: (String) -> Unit,
+        commitManifest: (() -> Unit)? = null
     ) {
         val downloads = dependencies.filter { it.url.isNotBlank() }
         downloads.forEach(::validateDownload)
@@ -45,7 +69,13 @@ object DependencyLibraries {
         try {
             val fresh = temporary.resolve("fresh")
             // Finish every download before replacing any library in the open project.
-            download(fresh, downloads, check, progress)
+            if (commitManifest == null) {
+                download(fresh, downloads, check, progress)
+            } else {
+                val dependency = downloads.single()
+                progress("Downloading dependency ${dependency.name}")
+                downloadPackage(fresh, dependency, check, requireExactVersion = true)
+            }
             check()
             val backup = temporary.resolve("backup")
             Files.createDirectories(backup)
@@ -58,6 +88,8 @@ object DependencyLibraries {
                 replacements.add(destination to previous)
                 Files.move(fresh.resolve(".awt/dependencies").resolve(dependency.name), destination)
             }
+            check()
+            commitManifest?.invoke()
         } catch (failure: Exception) {
             for ((destination, previous) in replacements.asReversed()) {
                 try {
@@ -94,14 +126,23 @@ object DependencyLibraries {
         root: Path,
         dependencies: List<Dependency>,
         check: () -> Unit = {},
-        progress: (String) -> Unit = {}
+        progress: (String) -> Unit = {},
+        onFailure: ((Dependency, Exception) -> Unit)? = null
     ) {
         dependencies.forEach { dependency ->
             check()
             validateDownload(dependency)
             if (dependency.url.isBlank()) return@forEach
             progress("Downloading dependency ${dependency.name}")
-            downloadPackage(root, dependency, check)
+            try {
+                downloadPackage(root, dependency, check)
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: Exception) {
+                if (onFailure == null) throw e
+                check()
+                onFailure(dependency, e)
+            }
         }
     }
 
@@ -115,7 +156,7 @@ object DependencyLibraries {
         }
     }
 
-    private fun downloadPackage(root: Path, dependency: Dependency, check: () -> Unit) {
+    private fun downloadPackage(root: Path, dependency: Dependency, check: () -> Unit, requireExactVersion: Boolean = false) {
         val destination = root.resolve(".awt/dependencies").resolve(dependency.name)
         require(!Files.exists(destination)) { "Dependency destination already exists: ${dependency.name}." }
         val temporaryRoot = root.resolve(".awt/helper")
@@ -135,6 +176,11 @@ object DependencyLibraries {
             val manifest = JsonParser.parseString(Files.readString(payload.resolve("manifest.json"))).asJsonObject
             require(manifest["name"]?.asString == dependency.name) {
                 "Downloaded dependency manifest name does not match ${dependency.name}."
+            }
+            if (requireExactVersion) {
+                require(manifest["version"]?.asString == dependency.version) {
+                    "Downloaded dependency version does not match ${dependency.version}."
+                }
             }
             check()
             Files.createDirectories(destination.parent)

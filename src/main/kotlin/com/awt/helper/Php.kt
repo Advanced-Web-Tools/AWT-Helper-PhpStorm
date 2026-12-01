@@ -41,8 +41,8 @@ object Php {
     }
     fun arguments(project: Project?, explicit: String): List<String> {
         val exe = executable(project, explicit)
-        val selected = selectedInterpreter(project)
-        return if (explicit.isBlank() && !selected?.customIni.isNullOrBlank()) listOf(exe, "-c", selected!!.customIni) else listOf(exe)
+        val customIni = if (explicit.isBlank()) selectedInterpreter(project)?.customIni else null
+        return if (customIni.isNullOrBlank()) listOf(exe) else listOf(exe, "-c", customIni)
     }
     fun capture(command: List<String>, directory: Path?, input: String = "", indicator: ProgressIndicator? = null, timeoutSeconds: Long = 60): String {
         val p = ProcessBuilder(command).apply { if (directory != null) directory(directory.toFile()); redirectErrorStream(true) }.start()
@@ -66,41 +66,74 @@ object Php {
             return out
         } finally { if (p.isAlive) p.destroyForcibly(); executor.shutdownNow() }
     }
-    fun check(project: Project?, explicit: String, extensions: List<String>, framework: Boolean = false, indicator: ProgressIndicator? = null) {
+    fun check(
+        project: Project?, explicit: String, extensions: List<String>, framework: Boolean = false,
+        indicator: ProgressIndicator? = null, minimumVersion: Int = if (framework) 80200 else 80000
+    ) {
+        val info = inspect(project, explicit, indicator)
+        require(info.version >= minimumVersion) {
+            "PHP ${minimumVersion / 10000}.${minimumVersion / 100 % 100}+ is required for this AWT operation."
+        }
+        val missing = extensions.filter { it.lowercase() !in info.extensions }
+        require(missing.isEmpty()) { "Missing PHP extensions: ${missing.joinToString()}. Enable them for the selected CLI interpreter." }
+        if ("readline" in extensions) require(info.readline) { "AWT CLI installer requires PHP readline support." }
+    }
+
+    internal data class InterpreterInfo(val version: Int, val extensions: Set<String>, val readline: Boolean)
+
+    internal fun inspect(project: Project?, explicit: String, indicator: ProgressIndicator?): InterpreterInfo {
         val out = capture(arguments(project, explicit) + listOf("-r", "echo json_encode(['version'=>PHP_VERSION_ID,'extensions'=>get_loaded_extensions(),'readline'=>function_exists('readline')]);"), null, indicator = indicator)
         val info = com.google.gson.JsonParser.parseString(out.trim()).asJsonObject
-        require(info["version"].asInt >= if(framework) 80200 else 80000) { if(framework) "This AWT release requires PHP 8.2+ (readonly classes)." else "Build environment requires PHP 8.0+." }
-        val loaded = info["extensions"].asJsonArray.map { it.asString.lowercase() }
-        val missing = extensions.filter { it.lowercase() !in loaded }
-        require(missing.isEmpty()) { "Missing PHP extensions: ${missing.joinToString()}. Enable them for the selected CLI interpreter." }
-        if ("readline" in extensions) require(info["readline"].asBoolean) { "AWT CLI installer requires PHP readline support." }
-    }
-    fun testDatabase(project: Project?, explicit: String, db: DatabaseInput, indicator: ProgressIndicator?) {
-        db.validate()
-        check(project, explicit, listOf("PDO", "pdo_mysql", "readline"), true, indicator)
-        val script = "\$c=json_decode(stream_get_contents(STDIN),true);try {new PDO('mysql:host='.\$c['host'].';port='.\$c['port'].';dbname='.\$c['name'],\$c['username'],\$c['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_TIMEOUT=>5]);echo 'OK';}catch(Throwable \$e){echo 'Connection failed (code '.\$e->getCode().'). Verify hostname, port, database, credentials and PDO MySQL configuration.';}"
-        val result = capture(arguments(project, explicit) + listOf("-r", script), null, json.toJson(db), indicator)
-        require(result == "OK") { result }
+        return InterpreterInfo(info["version"].asInt,
+            info["extensions"].asJsonArray.map { it.asString.lowercase() }.toSet(), info["readline"].asBoolean)
     }
     fun sitePath(project: Project?, config: HelperConfig, indicator: ProgressIndicator?): String {
-        val dbFile = Path.of(config.frameworkPath).resolve("awt_data/config/awt_db.php")
-        val script = "require " + phpString(dbFile.toString()) + ";try {\$pdo=new PDO(DB_TYPE.':host='.DB_HOSTNAME.';dbname='.DB_NAME,DB_USERNAME,DB_PASSWORD,[PDO::ATTR_TIMEOUT=>5,PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);\$q=\$pdo->query(\"SELECT value FROM awt_setting WHERE package_id=1 AND name='Hostname Path'\");echo json_encode(['path'=>\$q->fetchColumn()?:'/']);}catch(Throwable \$e){echo json_encode(['error'=>'Cannot read the AWT website path. Check database connectivity and the local PHP PDO driver.']);}"
-        val result = capture(arguments(project,config.phpExecutable) + listOf("-r",script),null,indicator=indicator)
+        val framework = Path.of(config.frameworkPath)
+        val script = """
+            require './awt_data/config/awt_db.php';
+            try {
+                ${'$'}sqlite = DB_TYPE === 'sqlite';
+                if (${'$'}sqlite && !is_file(DB_NAME)) throw new RuntimeException('SQLite database file is missing.');
+                ${'$'}driver = DB_TYPE === 'postgresql' ? 'pgsql' : DB_TYPE;
+                ${'$'}dsn = ${'$'}sqlite ? 'sqlite:' . DB_NAME : ${'$'}driver . ':host=' . DB_HOSTNAME . ';dbname=' . DB_NAME;
+                ${'$'}pdo = new PDO(${'$'}dsn, ${'$'}sqlite ? null : DB_USERNAME, ${'$'}sqlite ? null : DB_PASSWORD,
+                    [PDO::ATTR_TIMEOUT => 5, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                ${'$'}query = ${'$'}pdo->query("SELECT value FROM awt_setting WHERE package_id=1 AND name='Hostname Path'");
+                echo json_encode(['path' => ${'$'}query->fetchColumn() ?: '/']);
+            } catch (Throwable ${'$'}error) {
+                echo json_encode(['error' => 'Cannot read the AWT website path. Check the database and the local PHP PDO driver.']);
+            }
+        """.trimIndent()
+        val result = capture(arguments(project, config.phpExecutable) + listOf("-r", script), framework, indicator = indicator)
         val data = com.google.gson.JsonParser.parseString(result).asJsonObject
         require(!data.has("error")) { data["error"].asString }
         return data["path"].asString
     }
-    fun install(project: Project?, config: HelperConfig, root: Path, db: DatabaseInput, indicator: ProgressIndicator) {
-        testDatabase(project, config.phpExecutable, db, indicator)
+    fun install(project: Project?, config: HelperConfig, root: Path, installation: InstallationInput, indicator: ProgressIndicator) {
+        installSqliteFramework(project, config, installation, indicator)
+        config.websiteName = installation.website
+        config.hostnamePath = installation.hostPath
+        config.databaseHostname = null
+        config.databasePort = null
+        config.databaseName = null
+        config.databaseUsername = null
+        enableDevelopment(config, root)
+    }
+
+    internal fun installSqliteFramework(project: Project?, config: HelperConfig, installation: InstallationInput, indicator: ProgressIndicator? = null) {
+        val input = Commands.installerInput(installation)
+        val extensions = listOf("PDO", "pdo_sqlite", "readline", "dom", "fileinfo", "session", "curl", "zip", "openssl", "json", "ctype", "filter")
+        check(project, config.phpExecutable, extensions, indicator = indicator, minimumVersion = 80300)
         val framework = Path.of(config.frameworkPath)
         validateFramework(framework, false)
-        // Supply the original CLI command via its stdin parser, keeping credentials out of process arguments.
-        val output = capture(arguments(project, config.phpExecutable) + "awt", framework, Commands.installerInput(db), indicator, 300)
-        require(output.contains("Installation completed.")) { "AWT CLI installation did not complete. Verify the database permissions and PHP extensions. The existing database may contain partially created AWT tables." }
+        val command = arguments(project, config.phpExecutable) + "awt"
+        val help = capture(command, framework, "help install\n", indicator)
+        require(help.contains("type:\"sqlite\"")) { "This AWT release does not support SQLite installation. Choose a release with SQLite support." }
+        val output = capture(command, framework, input, indicator, 300)
+        require(output.contains("Installation completed.")) {
+            "AWT CLI installation did not complete. Check that the framework directory is writable and PHP can use PDO SQLite."
+        }
         validateFramework(framework, true)
-        config.websiteName = db.website; config.hostnamePath = db.hostPath
-        config.databaseHostname=db.host; config.databasePort=db.port; config.databaseName=db.name; config.databaseUsername=db.username
-        enableDevelopment(config, root)
     }
     fun enableDevelopment(config: HelperConfig, root: Path) {
         val secret = java.security.SecureRandom().let { random -> ByteArray(32).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it) } }

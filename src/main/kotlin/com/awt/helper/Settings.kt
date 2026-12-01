@@ -35,32 +35,32 @@ class AwtSettings(private val project: Project) : Configurable {
         val config = try { f.read(baseline ?: HelperConfig()) } catch(e: Exception) { throw ConfigurationException(e.message ?: "Invalid settings.") }
         val root = project.basePath?.let { Path.of(it) } ?: throw ConfigurationException("Open a local AWT project before applying settings.")
         val framework = try { Path.of(config.frameworkPath).toAbsolutePath().normalize() } catch(e: Exception) { throw ConfigurationException("Select a framework directory.") }
-        var db: DatabaseInput? = null
+        var pendingInstallation: InstallationInput? = null
         try {
-            validateFramework(framework,config.mode == FrameworkMode.EXISTING)
+            if (config.mode != FrameworkMode.BUILD_ONLY) validateFramework(framework,config.mode == FrameworkMode.EXISTING)
             if(config.mode == FrameworkMode.INSTALLED) {
                 require(framework == root.resolve(".awt/framework").toAbsolutePath().normalize()) { "Installed mode is only available for the downloaded framework in .awt/framework. Use EXISTING for an external installation." }
                 if(runCatching { validateFramework(framework,true) }.isFailure) {
-                    val database = DatabaseForm()
+                    val installation = InstallationForm()
                     val dialog = object : DialogWrapper(project) {
                         init { title = "Install AWT Framework"; init() }
-                        override fun createCenterPanel(): JComponent = database.panel
-                        override fun doValidate() = runCatching { database.read(); null }.getOrElse { com.intellij.openapi.ui.ValidationInfo(it.message ?: "Invalid database configuration.") }
+                        override fun createCenterPanel(): JComponent = installation.panel
+                        override fun doValidate() = runCatching { installation.read(); null }.getOrElse { com.intellij.openapi.ui.ValidationInfo(it.message ?: "Invalid installation settings.") }
                     }
                     if(!dialog.showAndGet()) throw ConfigurationException("Installation was cancelled; framework mode has not changed.")
-                    db = database.read()
+                    pendingInstallation = installation.read()
                 }
             }
         } catch(e: ConfigurationException) { throw e }
         catch(e: Exception) { throw ConfigurationException(e.message ?: "Invalid framework directory.") }
         val enteredSecret = String(f.secret.password)
-        val database = db
+        val installation = pendingInstallation
         running = true
         object : Task.Backgroundable(project,"Apply AWT Helper settings",true) {
             override fun run(indicator: ProgressIndicator) {
                 try {
-                    Php.check(project,config.phpExecutable,emptyList(),config.mode != FrameworkMode.REFERENCE,indicator)
-                    if(database != null) Php.install(project,config,root,database,indicator)
+                    Php.check(project,config.phpExecutable,emptyList(),config.mode.canServe,indicator)
+                    if (installation != null) Php.install(project, config, root, installation, indicator)
                     else {
                         if(config.mode == FrameworkMode.INSTALLED && baseline?.mode != FrameworkMode.INSTALLED) {
                             config.hostnamePath = Php.sitePath(project,config,indicator)
